@@ -1,0 +1,347 @@
+rules_version = '2';
+
+// ============================================================
+// ボドゲ会ナビ セキュリティルール
+//
+// 入場の仕組み
+//  ・端末は匿名認証でログインし、自分の「端末票」(devices/{uid}) に
+//    合言葉・管理者パスコード・個人暗証番号から作ったハッシュ値を書く。
+//  ・正しい値は secrets / pins に保存されている。この2つは誰にも読めない
+//    (このルール自身だけが照合に使う)。
+//  ・端末票の値が一致した端末だけが、データを読み書きできる。
+// ============================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- 照合に使う関数 ----------
+    function signedIn() {
+      return request.auth != null;
+    }
+    // この端末の端末票
+    function dev() {
+      return get(/databases/$(database)/documents/devices/$(request.auth.uid)).data;
+    }
+    // 合言葉が一致しているか
+    function memberD(d) {
+      return d.get('gate', '') == get(/databases/$(database)/documents/secrets/gate).data.hash;
+    }
+    // 管理者パスコードが一致しているか
+    function adminD(d) {
+      return d.get('admin', '') == get(/databases/$(database)/documents/secrets/admin).data.hash;
+    }
+    // メンバー mid 本人か(個人暗証番号が一致しているか)
+    function meD(d, mid) {
+      return mid != ''
+        && d.get('memberId', '') == mid
+        && exists(/databases/$(database)/documents/pins/$(mid))
+        && d.get('memberKey', '') == get(/databases/$(database)/documents/pins/$(mid)).data.hash;
+    }
+    // 本人確認済みのメンバーか
+    function verifiedD(d) {
+      return meD(d, d.get('memberId', ''));
+    }
+    function isMember() {
+      return signedIn() && memberD(dev());
+    }
+    function isAdmin() {
+      return signedIn() && adminMember(dev());
+    }
+    function adminMember(d) {
+      return memberD(d) && adminD(d);
+    }
+    // 変更されたのが指定した項目だけか
+    function changedOnly(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+    // field(メンバーIDごとのマップ)のうち、自分の分だけを変更しているか
+    function mineOnly(field, d) {
+      return request.resource.data.get(field, {})
+        .diff(resource.data.get(field, {}))
+        .affectedKeys()
+        .hasOnly([d.get('memberId', '')]);
+    }
+    function shortStr(v, max) {
+      return v is string && v.size() > 0 && v.size() <= max;
+    }
+    function validSecret() {
+      return request.resource.data.keys().hasOnly(['hash', 'at'])
+        && request.resource.data.hash is string
+        && request.resource.data.hash.size() == 64;
+    }
+
+    // ---------- 合言葉・管理者パスコード(誰にも読めない) ----------
+    match /secrets/{id} {
+      allow read: if false;
+      // 初期設定: どちらもまだ無いときに限り、2つ同時に作成できる
+      allow create: if signedIn()
+        && (id == 'gate' || id == 'admin')
+        && !exists(/databases/$(database)/documents/secrets/gate)
+        && !exists(/databases/$(database)/documents/secrets/admin)
+        && existsAfter(/databases/$(database)/documents/secrets/gate)
+        && existsAfter(/databases/$(database)/documents/secrets/admin)
+        && validSecret();
+      // 変更は管理者だけ
+      allow update: if isAdmin() && (id == 'gate' || id == 'admin') && validSecret();
+      allow delete: if false;
+    }
+
+    // ---------- 個人暗証番号(誰にも読めない) ----------
+    match /pins/{mid} {
+      allow read: if false;
+      // 未設定のメンバーの暗証番号を最初に決める
+      allow create: if isMember()
+        && exists(/databases/$(database)/documents/members/$(mid))
+        && validSecret();
+      // 変更は本人だけ
+      allow update: if signedIn() && pinUpdate(dev(), mid);
+      // リセットは管理者だけ
+      allow delete: if isAdmin();
+    }
+    function pinUpdate(d, mid) {
+      return memberD(d) && meD(d, mid) && validSecret();
+    }
+
+    // ---------- 初期設定が済んでいるかの目印(中身は空) ----------
+    match /public/{id} {
+      allow get: if signedIn();
+      allow create: if signedIn()
+        && id == 'status'
+        && !exists(/databases/$(database)/documents/secrets/gate)
+        && existsAfter(/databases/$(database)/documents/secrets/gate)
+        && request.resource.data.keys().hasOnly(['ready', 'at']);
+    }
+
+    // ---------- 端末票(本人の端末だけが読み書きできる) ----------
+    match /devices/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid && validDevice();
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+    function devStr(key) {
+      return request.resource.data.get(key, '') is string
+        && request.resource.data.get(key, '').size() <= 100;
+    }
+    function validDevice() {
+      return request.resource.data.keys().hasOnly(['gate', 'admin', 'memberId', 'memberKey', 'at'])
+        && devStr('gate') && devStr('admin') && devStr('memberId') && devStr('memberKey')
+        && request.resource.data.get('at', 0) is number;
+    }
+
+    // ---------- 照合結果の確認用(中身は無い) ----------
+    match /probe_member/{x} {
+      allow get: if isMember();
+    }
+    match /probe_admin/{x} {
+      allow get: if isAdmin();
+    }
+    match /probe_me/{mid} {
+      allow get: if signedIn() && probeMe(dev(), mid);
+    }
+    function probeMe(d, mid) {
+      return memberD(d) && meD(d, mid);
+    }
+
+    // ---------- アプリの設定(文言・テーマ) ----------
+    match /meta/{id} {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+
+    // ---------- メンバー ----------
+    match /members/{mid} {
+      allow read: if isMember();
+      allow create, delete: if isAdmin();
+      allow update: if signedIn() && memberUpdate(dev(), mid);
+    }
+    // 管理者は何でも変更できる。本人は名前と色だけ。
+    // 暗証番号を決めたときは、誰でも「設定済み」の印(hasPin)だけ付けられる。
+    function memberUpdate(d, mid) {
+      return memberD(d) && (
+        adminD(d)
+        || (meD(d, mid)
+            && changedOnly(['name', 'color'])
+            && shortStr(request.resource.data.name, 40)
+            && shortStr(request.resource.data.color, 9))
+        || (changedOnly(['hasPin'])
+            && request.resource.data.hasPin == true
+            && existsAfter(/databases/$(database)/documents/pins/$(mid)))
+      );
+    }
+
+    // ---------- 場所リスト・やることリスト ----------
+    match /venues/{id} {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+    match /games/{id} {
+      allow read: if isMember();
+      allow write: if isAdmin();
+    }
+
+    // ---------- イベント ----------
+    match /events/{id} {
+      allow read: if isMember();
+      allow create: if signedIn() && eventCreate(dev());
+      allow update: if signedIn() && eventUpdate(dev());
+      allow delete: if isAdmin();
+    }
+    function eventCreate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d)
+            && request.resource.data.createdBy == d.get('memberId', '')
+            && request.resource.data.phase == 'date'
+            && request.resource.data.archived == false
+            && shortStr(request.resource.data.title, 100))
+      );
+    }
+    // 日程の確定・最終決定・差し戻しは管理者だけ。
+    // メンバーは自分の回答と自分の投票だけ変えられる。
+    // 決定済みイベントを「過去」へ移すのは誰でもできる。
+    function eventUpdate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d)
+            && changedOnly(['answers', 'venueVotes', 'gameVotes', 'attend'])
+            && mineOnly('answers', d)
+            && mineOnly('venueVotes', d)
+            && mineOnly('gameVotes', d)
+            && mineOnly('attend', d))
+        || (changedOnly(['archived'])
+            && resource.data.phase == 'done'
+            && request.resource.data.archived == true)
+      );
+    }
+
+    // ---------- くじ ----------
+    match /lotteries/{id} {
+      allow read: if isMember();
+      allow create: if signedIn() && lotteryCreate(dev());
+      allow update: if signedIn() && lotteryUpdate(dev());
+      allow delete: if signedIn() && lotteryDelete(dev());
+    }
+    function lotteryCreate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d)
+            && request.resource.data.createdBy == d.get('memberId', '')
+            && shortStr(request.resource.data.title, 100))
+      );
+    }
+    // メンバーができるのは、めくる・引き直すだけ(参加者や配役は変えられない)
+    function lotteryUpdate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || changedOnly(['revealed', 'bottomIdx', 'mapping', 'rungs', 'levels', 'drawnAt'])
+      );
+    }
+    function lotteryDelete(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d) && resource.data.get('createdBy', '') == d.get('memberId', ''))
+      );
+    }
+
+    // ---------- 掲示板 ----------
+    match /threads/{tid} {
+      allow read: if isMember();
+      allow create: if signedIn() && threadCreate(dev());
+      allow update: if signedIn() && threadUpdate(dev());
+      allow delete: if isAdmin();
+
+      match /posts/{pid} {
+        allow read: if isMember();
+        allow create: if signedIn() && postCreate(dev());
+        allow update: if isAdmin();
+        allow delete: if signedIn() && postDelete(dev());
+      }
+    }
+    function threadCreate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d)
+            && request.resource.data.createdBy == d.get('memberId', '')
+            && shortStr(request.resource.data.title, 100))
+      );
+    }
+    function threadUpdate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || changedOnly(['lastTs', 'lastText', 'lastBy', 'count'])
+      );
+    }
+    // 書き込みは本人の名前でしかできない
+    function postCreate(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d)
+            && request.resource.data.memberId == d.get('memberId', '')
+            && shortStr(request.resource.data.text, 2000))
+      );
+    }
+    function postDelete(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d) && resource.data.get('memberId', '') == d.get('memberId', ''))
+      );
+    }
+
+    // ---------- タイマー(全員で共有) ----------
+    match /live/{id} {
+      allow read, write: if isMember();
+    }
+
+    // ---------- 買い出しリスト ----------
+    match /shoplists/{id} {
+      allow read, delete: if isMember();
+      allow create, update: if isMember() && shortStr(request.resource.data.title, 100);
+      match /items/{iid} {
+        allow read, write: if isMember();
+      }
+      match /receipts/{rid} {
+        allow read, write: if isMember();
+      }
+    }
+
+    // ---------- クイズ ----------
+    match /quiz/{id} {
+      allow read: if isMember();
+      allow create: if signedIn() && quizCreate(dev());
+      allow update: if signedIn() && quizUpdate(dev());
+      allow delete: if signedIn() && quizDelete(dev());
+    }
+    function quizCreate(d) {
+      return memberD(d) && verifiedD(d)
+        && request.resource.data.hostId == d.get('memberId', '')
+        && shortStr(request.resource.data.kind, 20);
+    }
+    // 進行(出題・判定・タイマー)は司会の端末だけ。参加者は自分の参加表明と自分の回答だけ書ける。
+    function quizUpdate(d) {
+      return memberD(d) && verifiedD(d) && (
+        resource.data.hostId == d.get('memberId', '')
+        || (changedOnly(['joined', 'submits'])
+            && mineOnly('joined', d)
+            && mineOnly('submits', d))
+      );
+    }
+    function quizDelete(d) {
+      return memberD(d) && (
+        adminD(d)
+        || (verifiedD(d) && resource.data.hostId == d.get('memberId', ''))
+      );
+    }
+
+    // ---------- ミニゲームの問題集(みんなが追加した問題) ----------
+    match /quizbank/{id} {
+      allow read, delete: if isMember();
+      allow create, update: if isMember() && shortStr(request.resource.data.q, 200);
+    }
+
+    // ---------- ボドゲ棚 ----------
+    match /shelf/{id} {
+      allow read: if isMember();
+      allow create, update: if isMember() && shortStr(request.resource.data.title, 100);
+      allow delete: if isMember();
+    }
+  }
+}
