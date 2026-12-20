@@ -10,12 +10,12 @@
 // ============================================================
 
 const firebaseConfig = {
-  apiKey: "ここを書き換え",
-  authDomain: "ここを書き換え",
-  projectId: "ここを書き換え",
-  storageBucket: "ここを書き換え",
-  messagingSenderId: "ここを書き換え",
-  appId: "ここを書き換え"
+  apiKey: "AIzaSyA0C4259I36Ou8oZSgmMO8uuhmCK6ZZoeQ",
+  authDomain: "bodoge-navi-ab84b.firebaseapp.com",
+  projectId: "bodoge-navi-ab84b",
+  storageBucket: "bodoge-navi-ab84b.firebasestorage.app",
+  messagingSenderId: "246767322078",
+  appId: "1:246767322078:web:34c7f7cbd15f071f5d134f"
 };
 
 // ↓ この行は消さないでください
