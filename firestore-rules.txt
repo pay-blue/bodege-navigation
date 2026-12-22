@@ -232,7 +232,7 @@ service cloud.firestore {
     function lotteryUpdate(d) {
       return memberD(d) && (
         adminD(d)
-        || changedOnly(['revealed', 'bottomIdx', 'mapping', 'rungs', 'levels', 'drawnAt'])
+        || changedOnly(['revealed', 'bottomIdx', 'mapping', 'rungs', 'levels', 'drawnAt', 'ended', 'openRooms'])
       );
     }
     function lotteryDelete(d) {
@@ -337,11 +337,155 @@ service cloud.firestore {
       allow create, update: if isMember() && shortStr(request.resource.data.q, 200);
     }
 
+    // ---------- アルバム(思い出の写真) ----------
+    // 追加は本人確認済みのメンバー。消せるのは追加した本人か管理者。大きさに上限をつける
+    match /photos/{id} {
+      allow read: if isMember();
+      allow create: if signedIn() && photoCreate(dev());
+      allow update: if signedIn() && photoOwner(dev()) && changedOnly(['caption']) && request.resource.data.caption.size() <= 100;
+      allow delete: if signedIn() && photoOwner(dev());
+      match /full/{fid} {
+        allow read, delete: if isMember();
+        allow create: if isMember() && request.resource.data.data is string && request.resource.data.data.size() < 950000;
+      }
+    }
+    function photoCreate(d) {
+      return memberD(d) && verifiedD(d)
+        && request.resource.data.by == d.get('memberId', '')
+        && request.resource.data.thumb is string
+        && request.resource.data.thumb.size() < 60000;
+    }
+    function photoOwner(d) {
+      return memberD(d) && (adminD(d) || (verifiedD(d) && resource.data.by == d.get('memberId', '')));
+    }
+
+    // ---------- 自分だけのメモ ----------
+    // 読み書きできるのは本人(暗証番号で確認済み)だけ。管理者モードでも読めない
+    match /notes/{mid}/items/{id} {
+      allow read, write: if signedIn() && noteOwner(dev(), mid);
+    }
+    function noteOwner(d, mid) {
+      return memberD(d) && meD(d, mid);
+    }
+
+    // ---------- 密談(マダミスの1対1チャット) ----------
+    // 部屋のIDは「くじID_メンバーID_メンバーID」。読めるのは、IDに名前が入っている2人(本人確認済み)だけ。
+    // 管理者モードでも読めない。2人とも公開に同意したときだけ、ほかのメンバーも読める。
+    match /rooms/{rid} {
+      allow get: if signedIn() && (roomParty(dev(), rid) || roomOpenDoc(dev(), rid));
+      allow create: if signedIn() && roomParty(dev(), rid) && roomShape()
+        && request.resource.data.get('agree', {}).keys().hasOnly([dev().get('memberId', '')]);
+      allow update: if signedIn() && roomParty(dev(), rid) && roomShape() && mineOnly('agree', dev());
+      match /msgs/{mid} {
+        allow read: if signedIn() && (roomParty(dev(), rid) || roomOpenMsgs(dev(), rid));
+        allow create: if signedIn() && roomParty(dev(), rid)
+          && request.resource.data.by == dev().get('memberId', '')
+          && shortStr(request.resource.data.text, 2000);
+      }
+    }
+    function roomParty(d, rid) {
+      return memberD(d) && verifiedD(d)
+        && rid.split('_').size() == 3
+        && (rid.split('_')[1] == d.get('memberId', '') || rid.split('_')[2] == d.get('memberId', ''));
+    }
+    function roomShape() {
+      return request.resource.data.keys().hasOnly(['lot', 'ask', 'agree', 'lastTs', 'lastBy']);
+    }
+    function bothAgreed(agree, rid) {
+      return rid.split('_').size() == 3 && agree.keys().hasAll([rid.split('_')[1], rid.split('_')[2]]);
+    }
+    function roomOpenDoc(d, rid) {
+      return memberD(d) && resource != null && bothAgreed(resource.data.get('agree', {}), rid);
+    }
+    function roomOpenMsgs(d, rid) {
+      return memberD(d) && bothAgreed(get(/databases/$(database)/documents/rooms/$(rid)).data.get('agree', {}), rid);
+    }
+
+    // ---------- チャット(選んだ相手とだけ話す。1対1でもグループでも) ----------
+    // 読み書きできるのは、members に入っている本人確認済みのメンバーだけ。管理者モードでも読めない。参加者は後から変えられない。
+    match /chats/{cid} {
+      allow get: if signedIn() && chatParty(dev(), resource.data.members);
+      allow create: if signedIn() && chatParty(dev(), request.resource.data.members)
+        && request.resource.data.members is list
+        && request.resource.data.members.size() >= 2 && request.resource.data.members.size() <= 10
+        && request.resource.data.createdBy == dev().get('memberId', '')
+        && request.resource.data.keys().hasOnly(['members', 'name', 'createdBy', 'at', 'lastTs', 'lastBy']);
+      allow update: if signedIn() && chatParty(dev(), resource.data.members)
+        && changedOnly(['name', 'lastTs', 'lastBy']);
+      allow delete: if signedIn() && chatParty(dev(), resource.data.members)
+        && resource.data.createdBy == dev().get('memberId', '');
+      match /msgs/{mid} {
+        allow read: if signedIn() && chatParty(dev(), get(/databases/$(database)/documents/chats/$(cid)).data.members);
+        allow create: if signedIn() && chatParty(dev(), get(/databases/$(database)/documents/chats/$(cid)).data.members)
+          && request.resource.data.by == dev().get('memberId', '')
+          && shortStr(request.resource.data.text, 2000);
+      }
+    }
+    function chatParty(d, members) {
+      return memberD(d) && verifiedD(d) && d.get('memberId', '') in members;
+    }
+    // 自分が参加しているチャットの一覧。読めるのは本人だけ。載せられるのは、そのチャットの参加者どうしだけ
+    match /chatIndex/{mid}/items/{cid} {
+      allow read, delete: if signedIn() && noteOwner(dev(), mid);
+      allow create, update: if signedIn()
+        && chatParty(dev(), get(/databases/$(database)/documents/chats/$(cid)).data.members)
+        && mid in get(/databases/$(database)/documents/chats/$(cid)).data.members;
+    }
+
+    // ---------- これやりたい!(やりたいことの一覧と投票) ----------
+    // 追加は本人確認済みのメンバー。直せる・消せるのは追加した本人か管理者。ほかの人は自分の「やりたい!」と、日程調整との紐づけだけ
+    match /wishes/{id} {
+      allow read: if isMember();
+      allow create: if signedIn() && wishCreate(dev());
+      allow update: if signedIn() && wishUpdate(dev());
+      allow delete: if signedIn() && wishOwner(dev());
+    }
+    function wishCreate(d) {
+      return memberD(d) && verifiedD(d)
+        && request.resource.data.by == d.get('memberId', '')
+        && shortStr(request.resource.data.title, 100);
+    }
+    function wishOwner(d) {
+      return memberD(d) && (adminD(d) || (verifiedD(d) && resource.data.by == d.get('memberId', '')));
+    }
+    function wishUpdate(d) {
+      return wishOwner(d)
+        || (memberD(d) && verifiedD(d) && changedOnly(['votes', 'eventId']) && mineOnly('votes', d));
+    }
+
     // ---------- ボドゲ棚 ----------
     match /shelf/{id} {
       allow read: if isMember();
       allow create, update: if isMember() && shortStr(request.resource.data.title, 100);
       allow delete: if isMember();
+    }
+
+    // ---------- 立て替えの記録(当人どうしだけ) ----------
+    // 置き場所は debts/「メンバーID_メンバーID」/items。読める・足せる・消せるのは、IDに名前が入っている2人(本人確認済み)だけ。
+    // 管理者モードでも読めない。書きかえはできない(直すときは消して足す)。
+    match /debts/{pid}/items/{id} {
+      allow read, delete: if signedIn() && debtParty(dev(), pid);
+      allow create: if signedIn() && debtParty(dev(), pid) && debtShape(dev(), pid);
+    }
+    function debtParty(d, pid) {
+      return memberD(d) && verifiedD(d)
+        && pid.split('_').size() == 2
+        && pid.split('_')[0] != pid.split('_')[1]
+        && (pid.split('_')[0] == d.get('memberId', '') || pid.split('_')[1] == d.get('memberId', ''));
+    }
+    function debtShape(d, pid) {
+      return request.resource.data.keys().hasOnly(['from', 'to', 'amount', 'memo', 'date', 'by', 'at'])
+        && request.resource.data.by == d.get('memberId', '')
+        && request.resource.data.from in pid.split('_')
+        && request.resource.data.to in pid.split('_')
+        && request.resource.data.from != request.resource.data.to
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0
+        && request.resource.data.amount <= 10000000
+        && request.resource.data.memo is string
+        && request.resource.data.memo.size() <= 200
+        && request.resource.data.date is string
+        && request.resource.data.date.size() <= 10;
     }
   }
 }
