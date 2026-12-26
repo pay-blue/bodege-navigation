@@ -315,10 +315,12 @@ service cloud.firestore {
         && request.resource.data.hostId == d.get('memberId', '')
         && shortStr(request.resource.data.kind, 20);
     }
-    // 進行(出題・判定・タイマー)は司会の端末だけ。参加者は自分の参加表明と自分の回答だけ書ける。
+    // 進行(出題・判定・タイマー)は司会の端末と、管理者モードの端末(司会の交代・一時停止などのため)。
+    // 参加者は自分の参加表明と自分の回答だけ書ける。
     function quizUpdate(d) {
       return memberD(d) && verifiedD(d) && (
         resource.data.hostId == d.get('memberId', '')
+        || adminD(d)
         || (changedOnly(['joined', 'submits'])
             && mineOnly('joined', d)
             && mineOnly('submits', d))
